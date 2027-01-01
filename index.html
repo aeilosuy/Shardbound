@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
+  <link rel="icon" href="data:," />
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>SHARDBOUND</title>
@@ -4654,6 +4655,140 @@ const NET = (() => {
     chooseQuestBuff: (args, s) => LOGIC.chooseQuestBuff(args[0], s),
   };
 
+  // Paste the URL from your Metered Open Relay dashboard below:
+  const METERED_TURN_URL = 'https://righttimeline.metered.live/api/v1/turn/credentials?apiKey=f0715c874794049aa980336787d91f7f4db9';
+
+  const PEER_CONFIG = {
+    config: {
+      iceServers: [
+        { urls: 'stun:stun.l.google.com:19302' },
+        { urls: 'stun:global.stun.twilio.com:3478' },
+      ],
+    },
+  };
+
+  let attemptId = 0;
+
+  async function getPeerConfig() {
+    if (
+      !METERED_TURN_URL ||
+      METERED_TURN_URL.includes('yourappname.metered.live') ||
+      METERED_TURN_URL.includes('API_KEY')
+    ) {
+      return PEER_CONFIG;
+    }
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 6000);
+    try {
+      const res = await fetch(METERED_TURN_URL, { signal: ctrl.signal });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const iceServers = await res.json();
+      const valid = Array.isArray(iceServers) ? iceServers.filter(s => s && s.urls) : [];
+      if (valid.length === 0) throw new Error('Empty iceServers response');
+      console.log('[SHARDBOUND P2P] Loaded ICE servers:', valid.length);
+      return { config: { iceServers: valid } };
+    } catch (err) {
+      console.warn('[SHARDBOUND P2P] TURN fetch failed; using STUN only:', err);
+      return PEER_CONFIG;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  let connectTimer = null;
+  let icePollTimer = null;
+
+  function clearConnectTimers() {
+    if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
+    if (icePollTimer) { clearInterval(icePollTimer); icePollTimer = null; }
+  }
+
+  function watchConnection(dc, statusEl, onFail) {
+    clearConnectTimers();
+    let attached = false;
+    let done = false;
+    let lastInfo = 'waiting-for-pc';
+
+    const dumpCandidates = async pc => {
+      if (!pc || typeof pc.getStats !== 'function') return;
+      const local = [];
+      const remote = [];
+      try {
+        const stats = await pc.getStats();
+        stats.forEach(r => {
+          if (r.type === 'local-candidate') local.push(`${r.candidateType}/${r.protocol}`);
+          else if (r.type === 'remote-candidate') remote.push(`${r.candidateType}/${r.protocol}`);
+        });
+        console.log('[SHARDBOUND P2P] Local candidates:', local);
+        console.log('[SHARDBOUND P2P] Remote candidates:', remote);
+      } catch (e) {
+        console.warn('[SHARDBOUND P2P] getStats failed:', e);
+      }
+    };
+
+    const fail = msg => {
+      if (done || conn !== dc || dc.open) return;
+      done = true;
+      clearConnectTimers();
+      console.error('[SHARDBOUND P2P]', msg);
+      onFail(msg);
+    };
+
+    const report = () => {
+      if (done || conn !== dc || dc.open) return;
+      const pc = dc.peerConnection;
+      if (!pc) return;
+      const ice = pc.iceConnectionState || 'new';
+      const gath = pc.iceGatheringState || '?';
+      const sig = pc.signalingState || '?';
+      const pcState = pc.connectionState || '?';
+      const dcState = dc.dataChannel ? dc.dataChannel.readyState : 'none';
+      lastInfo = `ICE:${ice} | GATH:${gath} | SIG:${sig} | PC:${pcState} | DC:${dcState}`;
+      console.log('[SHARDBOUND P2P]', lastInfo);
+      statusEl.textContent = `Negotiating P2P (${lastInfo})`;
+      if (ice === 'failed' || pcState === 'failed') {
+        const msg = `WebRTC failed (${lastInfo}). Direct P2P was blocked; add a TURN server or check network/WebRTC settings.`;
+        done = true;
+        clearConnectTimers();
+        dumpCandidates(pc).finally(() => {
+          if (conn !== dc || dc.open) return;
+          console.error('[SHARDBOUND P2P]', msg);
+          onFail(msg);
+        });
+      }
+    };
+
+    const attach = () => {
+      if (done || conn !== dc || dc.open) { clearConnectTimers(); return; }
+      const pc = dc.peerConnection;
+      if (!pc) {
+        statusEl.textContent = 'Waiting for WebRTC peerConnection...';
+        return;
+      }
+      if (attached) return;
+      attached = true;
+      pc.addEventListener('iceconnectionstatechange', report);
+      pc.addEventListener('icegatheringstatechange', report);
+      pc.addEventListener('signalingstatechange', report);
+      pc.addEventListener('connectionstatechange', report);
+      dc.on('iceStateChanged', state => {
+        console.log('[SHARDBOUND P2P] iceStateChanged:', state);
+        report();
+      });
+      report();
+    };
+
+    attach();
+    icePollTimer = setInterval(attach, 250);
+    connectTimer = setTimeout(async () => {
+      if (done || conn !== dc || dc.open) return;
+      report();
+      if (done) return;
+      await dumpCandidates(dc.peerConnection);
+      fail(`Timed out connecting (${lastInfo}). Direct P2P may be blocked — try a TURN relay or check firewall/WebRTC settings.`);
+    }, 25000);
+  }
+
   function generateCode() {
     let out = '';
     for (let i = 0; i < 6; i++) out += CODE_CHARS[Math.floor(Math.random() * CODE_CHARS.length)];
@@ -4675,6 +4810,8 @@ const NET = (() => {
   }
 
   function teardownPeer() {
+    attemptId++;
+    clearConnectTimers();
     const oldConn = conn;
     const oldPeer = peer;
     conn = null;
@@ -4724,8 +4861,9 @@ const NET = (() => {
     LOGIC.resetGame('solo');
   }
 
-  function hostRoom(retries = 1) {
+  async function hostRoom(retries = 1) {
     teardownPeer();
+    const myAttempt = attemptId;
     mode = 'pvp';
     mySide = 'player';
     showMenuView('host');
@@ -4743,9 +4881,13 @@ const NET = (() => {
 
     currentCode = generateCode();
     codeEl.textContent = currentCode;
+    statusEl.textContent = 'Loading relay credentials...';
+    const peerConfig = await getPeerConfig();
+    if (myAttempt !== attemptId) return;
+
     statusEl.textContent = 'Connecting to PeerJS signaling server...';
 
-    const myPeer = new Peer(ROOM_PREFIX + currentCode);
+    const myPeer = new Peer(ROOM_PREFIX + currentCode, peerConfig);
     peer = myPeer;
 
     myPeer.on('open', () => {
@@ -4754,13 +4896,25 @@ const NET = (() => {
     });
 
     myPeer.on('connection', incoming => {
-      if (peer !== myPeer) { incoming.close(); return; }
-      if (conn && conn.open) { incoming.close(); return; }
+      if (peer !== myPeer || (conn && conn.open)) { incoming.close(); return; }
+      if (conn && conn !== incoming) {
+        const stale = conn;
+        conn = null;
+        try { stale.close(); } catch {}
+      }
 
       conn = incoming;
+      statusEl.classList.remove('menu-error');
       statusEl.textContent = 'Guest connecting...';
+      watchConnection(incoming, statusEl, msg => {
+        statusEl.textContent = msg;
+        statusEl.classList.add('menu-error');
+        if (conn === incoming) conn = null;
+        try { incoming.close(); } catch {}
+      });
 
       incoming.on('open', () => {
+        clearConnectTimers();
         if (peer !== myPeer || conn !== incoming) return;
         connected = true;
         hideMenu();
@@ -4774,11 +4928,13 @@ const NET = (() => {
       });
 
       incoming.on('close', () => {
+        clearConnectTimers();
         if (peer !== myPeer || conn !== incoming) return;
         returnToMenu('Guest disconnected.');
       });
 
       incoming.on('error', err => {
+        clearConnectTimers();
         if (peer !== myPeer || conn !== incoming) return;
         returnToMenu(`Connection error: ${err?.type || err?.message || 'lost'}`);
       });
@@ -4795,7 +4951,7 @@ const NET = (() => {
     });
   }
 
-  function joinRoom(rawCode) {
+  async function joinRoom(rawCode) {
     const code = String(rawCode || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
     const statusEl = document.getElementById('joinStatus');
     statusEl.classList.remove('menu-error');
@@ -4813,11 +4969,16 @@ const NET = (() => {
     }
 
     teardownPeer();
+    const myAttempt = attemptId;
     mode = 'pvp';
     mySide = 'ai';
+    statusEl.textContent = 'Loading relay credentials...';
+    const peerConfig = await getPeerConfig();
+    if (myAttempt !== attemptId) return;
+
     statusEl.textContent = 'Connecting to signaling server...';
 
-    const myPeer = new Peer();
+    const myPeer = new Peer(undefined, peerConfig);
     peer = myPeer;
 
     myPeer.on('open', () => {
@@ -4825,8 +4986,15 @@ const NET = (() => {
       statusEl.textContent = `Joining room ${code}...`;
       const outConn = myPeer.connect(ROOM_PREFIX + code, { reliable: true });
       conn = outConn;
+      watchConnection(outConn, statusEl, msg => {
+        statusEl.textContent = msg;
+        statusEl.classList.add('menu-error');
+        if (conn === outConn) conn = null;
+        try { outConn.close(); } catch {}
+      });
 
       outConn.on('open', () => {
+        clearConnectTimers();
         if (peer !== myPeer || conn !== outConn) return;
         connected = true;
         hideMenu();
@@ -4839,11 +5007,13 @@ const NET = (() => {
       });
 
       outConn.on('close', () => {
+        clearConnectTimers();
         if (peer !== myPeer || conn !== outConn) return;
         returnToMenu('Host disconnected.');
       });
 
       outConn.on('error', err => {
+        clearConnectTimers();
         if (peer !== myPeer || conn !== outConn) return;
         statusEl.textContent = `Connection error: ${err?.type || err?.message || 'failed'}`;
         statusEl.classList.add('menu-error');
